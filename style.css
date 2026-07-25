@@ -1,0 +1,299 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: '*' }
+});
+
+app.use(express.static(path.join(__dirname, '../public')));
+
+// ─── Game Constants ───────────────────────────────────────────────
+const TICK_RATE = 30;
+const MAP_W = 1600;
+const MAP_H = 1200;
+const PLAYER_SPEED = 4;
+const BULLET_SPEED = 10;
+const PLAYER_RADIUS = 20;
+const BULLET_RADIUS = 6;
+const MAX_HP = 6000;
+const BULLET_DAMAGE = 1200;
+const SUPER_DAMAGE = 3000;
+const RELOAD_TIME = 1500;
+const SUPER_RELOAD_TIME = 4000;
+const RESPAWN_TIME = 3000;
+
+// Brawlers config
+const BRAWLERS = {
+  shelly: { color: '#FF6B6B', superColor: '#FF2244', bulletColor: '#FFD93D', name: 'シェリー', bulletCount: 3, spread: 15 },
+  colt:   { color: '#4ECDC4', superColor: '#00B4D8', bulletColor: '#90E0EF', name: 'コルト',   bulletCount: 1, spread: 0 },
+  bull:   { color: '#F4A261', superColor: '#E76F51', bulletColor: '#FFDDD2', name: 'ブル',     bulletCount: 1, spread: 0 },
+  brock:  { color: '#A8DADC', superColor: '#FFBE0B', bulletColor: '#FFBE0B', name: 'ブロック', bulletCount: 1, spread: 0 },
+};
+
+// Obstacle map (static walls)
+const OBSTACLES = [
+  { x: 200,  y: 200,  w: 100, h: 100 },
+  { x: 500,  y: 150,  w: 80,  h: 200 },
+  { x: 900,  y: 100,  w: 120, h: 120 },
+  { x: 1300, y: 200,  w: 100, h: 150 },
+  { x: 150,  y: 500,  w: 80,  h: 80  },
+  { x: 700,  y: 400,  w: 200, h: 80  },
+  { x: 1100, y: 350,  w: 80,  h: 200 },
+  { x: 1400, y: 450,  w: 120, h: 80  },
+  { x: 300,  y: 750,  w: 150, h: 80  },
+  { x: 650,  y: 700,  w: 80,  h: 150 },
+  { x: 950,  y: 650,  w: 200, h: 80  },
+  { x: 1250, y: 700,  w: 80,  h: 200 },
+  { x: 200,  y: 950,  w: 100, h: 100 },
+  { x: 550,  y: 950,  w: 80,  h: 150 },
+  { x: 900,  y: 900,  w: 120, h: 120 },
+  { x: 1300, y: 950,  w: 100, h: 100 },
+];
+
+// ─── Game State ───────────────────────────────────────────────────
+const rooms = {};
+
+function createRoom(roomId) {
+  return {
+    id: roomId,
+    players: {},
+    bullets: [],
+    bulletId: 0,
+    scores: {},
+    started: false,
+  };
+}
+
+function spawnPos(idx) {
+  const spawns = [
+    { x: 100, y: 100 },
+    { x: MAP_W - 100, y: MAP_H - 100 },
+    { x: MAP_W - 100, y: 100 },
+    { x: 100, y: MAP_H - 100 },
+  ];
+  return spawns[idx % spawns.length];
+}
+
+function createPlayer(id, name, brawler, idx) {
+  const pos = spawnPos(idx);
+  const cfg = BRAWLERS[brawler] || BRAWLERS.shelly;
+  return {
+    id, name, brawler,
+    x: pos.x, y: pos.y,
+    hp: MAX_HP,
+    maxHp: MAX_HP,
+    vx: 0, vy: 0,
+    angle: 0,
+    ammo: 3,
+    maxAmmo: 3,
+    superCharge: 0,
+    superReady: false,
+    lastShot: 0,
+    lastSuper: 0,
+    alive: true,
+    respawnAt: 0,
+    color: cfg.color,
+    superColor: cfg.superColor,
+    bulletColor: cfg.bulletColor,
+    kills: 0,
+    deaths: 0,
+    bulletCount: cfg.bulletCount,
+    spread: cfg.spread,
+  };
+}
+
+function rectOverlap(x, y, r, obs) {
+  return x + r > obs.x && x - r < obs.x + obs.w &&
+         y + r > obs.y && y - r < obs.y + obs.h;
+}
+
+function circleObstacleCollide(x, y, r) {
+  return OBSTACLES.some(o => rectOverlap(x, y, r, o));
+}
+
+function updateRoom(room) {
+  const now = Date.now();
+  // Respawn
+  for (const p of Object.values(room.players)) {
+    if (!p.alive && now >= p.respawnAt) {
+      const idx = Object.values(room.players).indexOf(p);
+      const pos = spawnPos(idx);
+      p.x = pos.x; p.y = pos.y;
+      p.hp = MAX_HP;
+      p.alive = true;
+    }
+    // Ammo regen
+    if (p.ammo < p.maxAmmo && now - p.lastShot > RELOAD_TIME) {
+      p.ammo = Math.min(p.maxAmmo, p.ammo + 1);
+      p.lastShot = now - RELOAD_TIME * (p.maxAmmo - p.ammo);
+    }
+  }
+
+  // Move players
+  for (const p of Object.values(room.players)) {
+    if (!p.alive) continue;
+    const nx = p.x + p.vx * PLAYER_SPEED;
+    const ny = p.y + p.vy * PLAYER_SPEED;
+    const clampX = Math.max(PLAYER_RADIUS, Math.min(MAP_W - PLAYER_RADIUS, nx));
+    const clampY = Math.max(PLAYER_RADIUS, Math.min(MAP_H - PLAYER_RADIUS, ny));
+    if (!circleObstacleCollide(clampX, p.y, PLAYER_RADIUS)) p.x = clampX;
+    if (!circleObstacleCollide(p.x, clampY, PLAYER_RADIUS)) p.y = clampY;
+  }
+
+  // Move bullets
+  room.bullets = room.bullets.filter(b => {
+    b.x += Math.cos(b.angle) * BULLET_SPEED;
+    b.y += Math.sin(b.angle) * BULLET_SPEED;
+    b.dist += BULLET_SPEED;
+    if (b.dist > b.maxDist) return false;
+    if (b.x < 0 || b.x > MAP_W || b.y < 0 || b.y > MAP_H) return false;
+    if (circleObstacleCollide(b.x, b.y, BULLET_RADIUS)) return false;
+
+    // Hit players
+    for (const p of Object.values(room.players)) {
+      if (!p.alive || p.id === b.ownerId) continue;
+      const dx = p.x - b.x, dy = p.y - b.y;
+      if (Math.sqrt(dx*dx + dy*dy) < PLAYER_RADIUS + BULLET_RADIUS) {
+        p.hp -= b.damage;
+        // Super charge for shooter
+        const shooter = room.players[b.ownerId];
+        if (shooter) {
+          shooter.superCharge = Math.min(100, shooter.superCharge + 20);
+          if (shooter.superCharge >= 100) shooter.superReady = true;
+        }
+        if (p.hp <= 0) {
+          p.alive = false;
+          p.deaths++;
+          p.respawnAt = now + RESPAWN_TIME;
+          if (shooter) {
+            shooter.kills++;
+            room.scores[shooter.id] = (room.scores[shooter.id] || 0) + 1;
+          }
+        }
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+// ─── Socket.IO ────────────────────────────────────────────────────
+io.on('connection', (socket) => {
+  let currentRoom = null;
+  let playerId = socket.id;
+
+  socket.on('join', ({ name, brawler, roomId }) => {
+    roomId = roomId || 'main';
+    if (!rooms[roomId]) rooms[roomId] = createRoom(roomId);
+    const room = rooms[roomId];
+    currentRoom = roomId;
+
+    const idx = Object.keys(room.players).length;
+    room.players[playerId] = createPlayer(playerId, name || 'プレイヤー', brawler || 'shelly', idx);
+    room.scores[playerId] = 0;
+
+    socket.join(roomId);
+    socket.emit('init', {
+      playerId,
+      mapW: MAP_W, mapH: MAP_H,
+      obstacles: OBSTACLES,
+      brawlers: BRAWLERS,
+    });
+    io.to(roomId).emit('state', buildState(room));
+  });
+
+  socket.on('input', ({ vx, vy, angle, shoot, super: useSuper }) => {
+    if (!currentRoom || !rooms[currentRoom]) return;
+    const room = rooms[currentRoom];
+    const p = room.players[playerId];
+    if (!p || !p.alive) return;
+
+    p.vx = vx || 0;
+    p.vy = vy || 0;
+    p.angle = angle || 0;
+
+    const now = Date.now();
+    if (shoot && p.ammo > 0 && now - p.lastShot > RELOAD_TIME / p.maxAmmo) {
+      p.ammo--;
+      p.lastShot = now;
+      const angles = p.bulletCount === 1
+        ? [p.angle]
+        : Array.from({ length: p.bulletCount }, (_, i) =>
+            p.angle + ((i - Math.floor(p.bulletCount / 2)) * (p.spread * Math.PI / 180)));
+      for (const a of angles) {
+        room.bullets.push({
+          id: room.bulletId++,
+          x: p.x + Math.cos(a) * 30,
+          y: p.y + Math.sin(a) * 30,
+          angle: a,
+          dist: 0,
+          maxDist: 600,
+          ownerId: playerId,
+          damage: BULLET_DAMAGE,
+          color: p.bulletColor,
+          isSuper: false,
+        });
+      }
+    }
+
+    if (useSuper && p.superReady && now - p.lastSuper > SUPER_RELOAD_TIME) {
+      p.superReady = false;
+      p.superCharge = 0;
+      p.lastSuper = now;
+      // Super: big explosive shot
+      room.bullets.push({
+        id: room.bulletId++,
+        x: p.x + Math.cos(p.angle) * 30,
+        y: p.y + Math.sin(p.angle) * 30,
+        angle: p.angle,
+        dist: 0,
+        maxDist: 900,
+        ownerId: playerId,
+        damage: SUPER_DAMAGE,
+        color: p.superColor,
+        isSuper: true,
+      });
+    }
+  });
+
+  socket.on('disconnect', () => {
+    if (currentRoom && rooms[currentRoom]) {
+      delete rooms[currentRoom].players[playerId];
+      delete rooms[currentRoom].scores[playerId];
+      io.to(currentRoom).emit('state', buildState(rooms[currentRoom]));
+    }
+  });
+});
+
+function buildState(room) {
+  return {
+    players: Object.values(room.players).map(p => ({
+      id: p.id, name: p.name, x: p.x, y: p.y,
+      hp: p.hp, maxHp: p.maxHp, alive: p.alive,
+      angle: p.angle, color: p.color, superColor: p.superColor,
+      ammo: p.ammo, maxAmmo: p.maxAmmo,
+      superCharge: p.superCharge, superReady: p.superReady,
+      kills: p.kills, deaths: p.deaths, brawler: p.brawler,
+    })),
+    bullets: room.bullets.map(b => ({
+      id: b.id, x: b.x, y: b.y, color: b.color, isSuper: b.isSuper,
+    })),
+    scores: room.scores,
+  };
+}
+
+// Game loop
+setInterval(() => {
+  for (const room of Object.values(rooms)) {
+    if (Object.keys(room.players).length === 0) continue;
+    updateRoom(room);
+    io.to(room.id).emit('state', buildState(room));
+  }
+}, 1000 / TICK_RATE);
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`🎮 Brawl Arena running on port ${PORT}`));
